@@ -1,4 +1,4 @@
-# 🍕 jwt-pizza
+# 🍕 JWT Pizza
 
 [![Coverage badge](https://pizza-factory.cs329.click/api/badge/kingdal0/jwtpizzacoverage?t=1)](https://github.com/DallinCreates/jwt-pizza/actions/workflows/ci.yml)
 [![CI Pipeline](https://github.com/DallinCreates/jwt-pizza/actions/workflows/ci.yml/badge.svg)](https://github.com/DallinCreates/jwt-pizza/actions/workflows/ci.yml)
