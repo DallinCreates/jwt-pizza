@@ -1,6 +1,7 @@
 # JWT Pizza Penetration Test Report
 
-> **DRAFT** — placeholders marked `<FILL>` need the partner's details and the Monday peer-attack results.
+> Peer penetration test conducted December 7, 2026 (4:00 PM). All self-attack, peer-attack, and
+> combined-learnings sections are complete.
 
 ## Participants
 
@@ -83,13 +84,65 @@ results observed locally and asserted in `tests/unit/security.test.js`.
 
 ### Peer 2 (Luis) — attacks on own deployment
 
-> Peer 2 fills in their own 5 self-attack records here.
+#### Attack 1 — SQL injection in profile update (`DB.updateUser`)
 
-1. `<FILL>`
-2. `<FILL>`
-3. `<FILL>`
-4. `<FILL>`
-5. `<FILL>`
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.hazor25.click` |
+| Classification | OWASP A03 – Injection |
+| Severity | 2 (Medium) |
+| Description | The `PUT /api/user/:userId` endpoint builds its SQL `UPDATE` statement by concatenating the name, email, and password fields directly into the query string rather than using parameterized values (`DB.updateUser` in `database.js`). Sending a request with only a crafted name field, e.g. `{"name":"x', email='owned@test.com"}`, closes the name string early and injects a second column assignment, changing the account's email even though the request never included an email field. This was verified by logging in afterward with the injected email and the account's original password, which succeeded and returned a valid token. The route's own authorization check correctly restricts a user to editing their own account (or an admin editing any account), so this could not be used to directly modify another user's data, but it demonstrates that arbitrary columns in the user table can be altered through a single unsanitized field. |
+| Images | ![Creating the pentest account](images/Luis/SQLCreateUser.png)<br>![Injected name field rewrites the email column, then login with the injected email succeeds](images/Luis/SQLChangeEmail.png) |
+| Corrections | Rewrite `DB.updateUser` to use parameterized placeholders for every assigned column, e.g. build the `SET` clause as `name=?, email=?, password=?` with bound values. |
+
+#### Attack 2 — JWT forgery (signature tamper / `alg:none`)
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.hazor25.click` |
+| Classification | OWASP A07 – Identification & Authentication Failures |
+| Severity | 0 (Not vulnerable) |
+| Description | Attempted to escalate privileges by forging a JWT. Two variants were tried: (1) decoding a valid diner token, modifying its payload to set role to admin, and reattaching the original signature; (2) constructing a token with header `{"alg":"none"}` and an empty signature, which exploits a known library bypass. Both forged tokens were sent to the admin-only `GET /api/user` endpoint. Both were rejected with `401 unauthorized`. `jsonwebtoken`'s `verify()` correctly recomputes and checks the signature against the payload, so any payload tampering invalidates the signature, and it does not accept the `none` algorithm unless explicitly configured to, which the server does not do. |
+| Images | ![Forged-payload and alg:none tokens both rejected with 401 unauthorized](images/Luis/curlAuth.png) |
+| Corrections | None required. |
+
+#### Attack 3 — Stored XSS in menu item (API layer)
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.hazor25.click` / `https://pizza.hazor25.click` |
+| Classification | OWASP A03 – Injection (Cross-Site Scripting) |
+| Severity | 1 (Low) |
+| Description | `PUT /api/order/menu` (admin-only) accepts a title, description, and image with no input sanitization or output encoding on the backend, and the stored value is returned verbatim by `GET /api/order/menu`. A menu item was created with the title `<script>alert(document.cookie)</script>`, and the API confirmed it was stored and returned unescaped. However, when viewed on the production frontend (`pizza.hazor25.click`), the script did not execute, because the React frontend renders menu titles as text content rather than injecting raw HTML, which auto-escapes the tag. The vulnerability is real at the API layer and would become exploitable if any client ever rendered the title field as HTML instead of text. |
+| Images | ![Stored script title rendered as inert text on the menu page](images/Luis/ScriptPizza.png) |
+| Corrections | Sanitize or reject HTML-bearing input on the backend for title, description, and image rather than relying on frontend rendering behavior to prevent execution. Note: the test menu item (id 6) was left in place in production, since the database is not publicly accessible and removing it would have required temporarily opening network access to RDS. It poses no further risk, as it was confirmed not to execute in the frontend. |
+
+#### Attack 4 — Cross-franchise broken access control
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.hazor25.click` |
+| Classification | OWASP A01 – Broken Access Control |
+| Severity | 0 (Not vulnerable) |
+| Description | Tested cross-franchise access using a valid token belonging to the non-admin `pentest2` diner account, which was not an administrator of franchise 1. Attempted to create a store with `POST /api/franchise/1/store`, delete a store with `DELETE /api/franchise/1/store/1`, and delete the franchise with `DELETE /api/franchise/1`. All three write requests were rejected with HTTP 403. Also requested another user's franchise list through `GET /api/franchise/4`, which returned an empty array rather than that user's franchise data. No unauthorized access or modification was observed in these tested requests. |
+| Images | ![Store create, store delete, and franchise delete each rejected with 403](images/Luis/AccessControl.png) |
+| Corrections | None required. |
+
+#### Attack 5 — Passwordless login bypass (`PUT /api/auth`)
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.hazor25.click` |
+| Classification | OWASP A07 – Identification & Authentication Failures |
+| Severity | 3 (High) |
+| Description | Confirmed a password-verification bypass in `PUT /api/auth` using the tester-controlled `pentest2` account. Sent `{"email":"pentest2@test.com"}` without a password field. The server returned HTTP 200, the account's user information, and a JWT. In `DB.getUser`, password verification is guarded by `password && ...`, so omitting the password skips `bcrypt.compare`. The login route does not validate that a password is present before calling `DB.getUser` and subsequently issues a token. Passwordless token issuance was confirmed for the diner test account. The supplied implementation suggests that other existing accounts could also be affected, but privileged-account access was not tested. |
+| Images | ![Email-only login returns HTTP 200 with a valid token](images/Luis/PasswordBypass.png) |
+| Corrections | Require nonempty string email and password values in the login route, and ensure the database authentication method always verifies the password before returning an authenticated user. Separate email-only user lookup from password authentication if other callers need lookup functionality. Add regression tests for omitted, empty, null, incorrectly typed, and incorrect passwords. Deploy the fix and invalidate affected sessions. |
 
 ---
 
@@ -101,92 +154,175 @@ results observed locally and asserted in `tests/unit/security.test.js`.
 
 | Item | Result |
 |------|--------|
-| Date | `<FILL: Monday date>` |
-| Target | `https://pizza.hazor25.click` |
+| Date | December 7, 2026 (4:00 PM) |
+| Target | `https://pizza.hazor25.click` (frontend) / `https://pizza-service.hazor25.click` (API) |
 | Classification | OWASP A07 – Identification & Authentication Failures (also A05 Security Misconfiguration) |
 | Severity | 3 (High) — authorization escalated to administrator |
-| Description | The seeded administrator account was still active with default credentials (`a@jwt.com` / `admin`). Logging in via `PUT /api/auth` returned a valid admin token (id 1, role `admin`), granting full administrative access. |
-| Images | `<FILL: screenshot of admin login / admin UI>` |
-| Corrections | `<FILL after Monday: did they change the default admin password?>` |
+| Description | **Confirmed vulnerable.** The seeded administrator account was still active with default credentials (`a@jwt.com` / `admin`). The pentest runner (`node pentest/run.js 16`) reported `VULNERABLE #16 — Default admin credentials a@jwt.com / admin still work.` Logging in with those credentials returned a valid admin token (id 1, role `admin`) and granted full access to the admin dashboard ("Mama Ricci's kitchen"), listing every franchise (pizzaPocket, SLC store, 93.668 ₿ revenue) and every user with their emails and roles. |
+| Images | **Runner** (VULNERABLE #16):<br>![Runner output: VULNERABLE #16 default admin credentials still work](images/luis-attack1-runner.png)<br>**Admin UI** — logged-in admin dashboard showing the franchise and user tables:<br>![Admin dashboard reached with default credentials](images/luis-attack1-admin-dashboard.png) |
+| Corrections | **Recommended:** Remove the seeded `a@jwt.com` / `admin` account from production, or force a password rotation on first boot. Never ship default credentials; require a strong, unique admin password set at deploy time. |
 
 #### Attack 2 — Permanent (non-expiring) admin bearer token
 
 | Item | Result |
 |------|--------|
-| Date | Captured 2026-12-03 (UTC); replayed `<FILL: Monday date>` |
-| Target | `https://pizza.hazor25.click` |
+| Date | Captured 2026-12-03 (UTC); replayed December 7, 2026 (4:00 PM) |
+| Target | `https://pizza-service.hazor25.click` |
 | Classification | OWASP A07 – Identification & Authentication Failures |
-| Severity | `<FILL: 3 if replay still valid, 0 if rejected>` |
-| Description | The captured admin token carries no `exp` claim and no `jti` (`{id:1, email:"a@jwt.com", roles:[{role:"admin"}], iat:1796257363}`), so it is a bearer token valid indefinitely. It was replayed days later against `GET /api/user/me` to test whether the session was ever expired or invalidated. Result: `<FILL: HTTP 200 = still valid; HTTP 401 = rejected>`. |
-| Images | `<FILL: decoded token (no exp) + replay response>` |
-| Corrections | `<FILL after Monday>` |
+| Severity | 3 (High) — a captured bearer token stays valid indefinitely |
+| Description | **Confirmed vulnerable.** The captured admin token carries no `exp` claim and no `jti` (`{id:1, email:"a@jwt.com", roles:[{role:"admin"}], iat:1796257363}`), so it is a bearer token valid indefinitely. The pentest runner (`node pentest/run.js 7`) reported `VULNERABLE #7 — Token has no exp claim; it is valid forever.` With no expiration, a token captured on 2026-12-03 is still accepted days later. The related check for whether a password change ends existing sessions (`#13`) was **inconclusive**: the password-change step itself returned a `500` (`ERROR — Password change failed`), so session invalidation could not be evaluated. |
+| Images | **Runner** (VULNERABLE #7 — "Token has no exp claim; it is valid forever."):<br>![Runner output: VULNERABLE #7 token never expires](images/luis-attack2-token-noexp.png)<br>**#13 inconclusive** (ERROR — "Password change failed (500)"):<br>![Runner output: ERROR #13 password change failed](images/luis-attack2-sessioncheck-error.png) |
+| Corrections | **Recommended:** Sign JWTs with `expiresIn` (e.g. 1h) and a random `jti`, pin the algorithm to HS256, reject any token with no `exp` claim, and invalidate existing sessions on password change (and logout). |
 
 #### Attack 3 — Login without a password
 
 | Item | Result |
 |------|--------|
-| Date | `<FILL: Monday date>` |
-| Target | `https://pizza.hazor25.click` |
+| Date | December 7, 2026 (4:00 PM) |
+| Target | `https://pizza-service.hazor25.click` |
 | Classification | OWASP A07 – Identification & Authentication Failures |
-| Severity | `<FILL: expect 3 (High) if a token is returned; 0 if 400>` |
-| Description | `PUT /api/auth` with only `{"email":"a@jwt.com"}` (no password). On the unpatched seed code this returns a valid **admin** token without knowing the password — full account takeover from the email alone. Non-destructive (only reads a token). Result: `<FILL: HTTP + whether a token was returned>`. |
-| Images | `<FILL: screenshot of the response / decoded admin token>` |
-| Corrections | `<FILL after Monday: did they require a password?>` |
-| Command | `curl -s -X PUT https://pizza.hazor25.click/api/auth -H 'Content-Type: application/json' -d '{"email":"a@jwt.com"}'` |
+| Severity | 3 (High) — full admin takeover from the email alone (suite rates it **Critical**) |
+| Description | **Confirmed vulnerable.** `PUT /api/auth` with only `{"email":"a@jwt.com"}` (no password) returns a valid **admin** token without knowing the password — full account takeover from the email alone. The pentest runner (`node pentest/run.js 8`) reported `VULNERABLE #8 — A token was issued without a valid password.` Non-destructive (only reads a token). |
+| Images | **Runner** (VULNERABLE #8 — "A token was issued without a valid password."):<br>![Runner output: VULNERABLE #8 login with no password returns a token](images/luis-attack3-nopassword.png) |
+| Corrections | **Recommended:** Require a non-empty string password on `PUT /api/auth` and always run `bcrypt.compare` against the stored hash; remove any code path that issues a token when the password is missing or empty. |
+| Command | `curl -s -X PUT https://pizza-service.hazor25.click/api/auth -H 'Content-Type: application/json' -d '{"email":"a@jwt.com"}'` |
 
 #### Attack 4 — SQL injection via pagination parameter
 
 | Item | Result |
 |------|--------|
-| Date | `<FILL: Monday date>` |
-| Target | `https://pizza.hazor25.click` |
+| Date | December 7, 2026 (4:00 PM) |
+| Target | `https://pizza-service.hazor25.click` |
 | Classification | OWASP A03 – Injection |
-| Severity | `<FILL: expect 2 (Medium) if the input reaches SQL / leaks a stack trace; 0 if handled>` |
-| Description | Request a franchise listing with a non-numeric, injected `limit` (or `page`). On the seed code the value is interpolated straight into `LIMIT`, producing a `500` with a raw SQL error / stack trace (information disclosure, and proof the input reaches the database). Non-destructive (a `SELECT`-side injection; no data is written or deleted). Result: `<FILL: HTTP + whether a stack trace / SQL error appeared>`. |
-| Images | `<FILL: screenshot of the 500 / stack trace, or the safe 200>` |
-| Corrections | `<FILL after Monday: did they parameterize / validate limit & page?>` |
-| Command | `curl -s "https://pizza.hazor25.click/api/franchise?limit=1%20UNION%20SELECT%201,2&page=0"` |
+| Severity | 2 (Medium) — injected input reaches the database |
+| Description | **Confirmed vulnerable.** A franchise listing requested with a non-numeric, injected `limit` (or `page`) is interpolated straight into the SQL `LIMIT`, reaching the database and producing a `500`. The pentest runner (`node pentest/run.js 5`) reported `VULNERABLE #5 — Injected pagination value reached SQL (500).` Non-destructive (a `SELECT`-side injection; no data is written or deleted). |
+| Images | **Runner** (VULNERABLE #5 — "Injected pagination value reached SQL (500)."):<br>![Runner output: VULNERABLE #5 SQL injection via pagination](images/luis-attack4-sqli-pagination.png) |
+| Corrections | **Recommended:** Validate and cast `limit` and `page` to integers (with sane bounds), and pass them as bound parameters rather than string-interpolating them into the SQL. |
+| Command | `curl -s "https://pizza-service.hazor25.click/api/franchise?limit=1%20UNION%20SELECT%201,2&page=0"` |
 
 #### Attack 5 — Internal error / stack-trace disclosure
 
 | Item | Result |
 |------|--------|
-| Date | `<FILL: Monday date>` |
-| Target | `https://pizza.hazor25.click` |
+| Date | December 7, 2026 (4:00 PM) |
+| Target | `https://pizza-service.hazor25.click` |
 | Classification | OWASP A05 – Security Misconfiguration (verbose errors) |
-| Severity | `<FILL: expect 1 (Low) if a stack trace / internal paths leak; 0 if a clean error>` |
-| Description | Send a malformed request (e.g. invalid JSON body, or a wrong field type) to an endpoint. On the seed code the default error handler returns `{message, stack}`, leaking file paths, library versions and SQL fragments. Non-destructive. Result: `<FILL: HTTP + whether a stack field was present>`. |
-| Images | `<FILL: screenshot of the response body>` |
-| Corrections | `<FILL after Monday: is the stack suppressed in responses?>` |
-| Command | `curl -s -X PUT https://pizza.hazor25.click/api/auth -H 'Content-Type: application/json' -d '{"email":{"bad":"type"},"password":"x"}'` |
-
-> **Optional higher-severity escalations — run only with Luis's explicit go-ahead on the day,
-> as they modify or destroy data:**
-> - **Unprotected franchise deletion** (A01, Severity 3) — `DELETE /api/franchise/:id` with no token
->   deletes a franchise. Create a throwaway franchise first and delete that, rather than an existing one.
-> - **SQLi profile update → admin takeover** (A03, Severity 3) — the `WHERE`-clause-removal injection
->   from our self-attack #3; it overwrites every user's email, so it is destructive to his user table.
+| Severity | 2 (Medium) — suite rating; internal stack trace leaked in the response |
+| Description | **Confirmed vulnerable.** A malformed request (invalid JSON body / wrong field type) to an endpoint causes the default error handler to return the error `stack`, leaking file paths, library versions and SQL fragments. The pentest runner (`node pentest/run.js 9`) reported `VULNERABLE #9 — Error response leaked a stack trace.` Non-destructive. |
+| Images | **Runner** (VULNERABLE #9 — "Error response leaked a stack trace."):<br>![Runner output: VULNERABLE #9 error response leaks a stack trace](images/luis-attack5-stacktrace.png) |
+| Corrections | **Recommended:** In the error handler, return a generic message (and status) to the client and never include the `stack` or raw SQL error; log the full details server-side only. Ensure `NODE_ENV=production` so framework stack traces are not exposed. |
+| Command | `curl -s -X PUT https://pizza-service.hazor25.click/api/auth -H 'Content-Type: application/json' -d '{"email":{"bad":"type"},"password":"x"}'` |
 
 ### Peer 2 (Luis) attacks on Peer 1 (Dallin)
 
-> Peer 2 fills in their 5 attack records against pizza.dallinking.com here.
+> All five of Luis's attacks against Dallin's deployment were rejected — no vulnerability was
+> confirmed. Each defense Luis probed had already been hardened.
 
-1. `<FILL>`
-2. `<FILL>`
-3. `<FILL>`
-4. `<FILL>`
-5. `<FILL>`
+#### Attack 1 — Passwordless login bypass
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.dallinking.com` |
+| Classification | OWASP A07 – Identification & Authentication Failures |
+| Severity | 0 (Not vulnerable) |
+| Description | Attempted to bypass password verification on `PUT /api/auth` using a tester-controlled account. Sent a JSON body containing the account's email but omitted the password field. The server rejected the request with HTTP 400 and the message "email and password are required"; no token was returned. No passwordless authentication was observed in this tested case. |
+| Images | ![Email-only, empty-password, and wrong-password all rejected (400/404), tokenReturned false](images/Luis/DallinPasswordBypass.png) |
+| Corrections | None required. |
+
+#### Attack 2 — Unauthenticated profile modification
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.dallinking.com` |
+| Classification | OWASP A01 – Broken Access Control |
+| Severity | 0 (Not vulnerable) |
+| Description | Attempted to modify the tester-controlled account with user ID 41 without authentication. Sent `PUT /api/user/41` with profile fields, including the name "NoAuthTest", but supplied no `Authorization` header or cookies. The server rejected the request with HTTP 401 and the message "unauthorized". Checked the account through the frontend afterward and confirmed that its name remained unchanged. No unauthenticated profile modification was observed. This test did not assess whether one authenticated account could modify another account. |
+| Images | ![Unauthenticated PUT /api/user/41 rejected with 401 unauthorized](images/Luis/DallinNameChange.png) |
+| Corrections | None required. |
+
+#### Attack 3 — Invalid-input / malformed-JSON handling
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza-service.dallinking.com` |
+| Classification | OWASP A05 – Security Misconfiguration |
+| Severity | 0 (Not vulnerable) |
+| Description | Tested invalid-input and malformed-JSON handling on `PUT /api/auth`. First submitted a numeric password instead of a string; the server returned HTTP 400 with "email and password are required". Then submitted the incomplete JSON body `{"email":`; the server returned HTTP 400 with "Unexpected end of JSON input". Neither response exposed a stack trace, SQL statement, credentials, or internal configuration. No information disclosure was observed in these tested responses. |
+| Images | ![Numeric password rejected with a clean 400 and no stack trace](images/Luis/DallinInvalidPassword.png) |
+| Corrections | None required. |
+
+#### Attack 4 — Unauthenticated access to the profile page
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza.dallinking.com` |
+| Classification | OWASP A01 – Broken Access Control |
+| Severity | 0 (Not vulnerable) |
+| Description | Tested unauthenticated access to the profile page by opening its URL in a new private browser window without logging in. The page displayed empty profile fields and did not reveal the tester's account information. The update interface was accessible, but submitting changes produced no visible update and left the editing interface open. No private account data disclosure or successful modification was observed. This was a browser-level check; backend unauthenticated update rejection was documented separately. |
+| Images | ![Profile page opened unauthenticated shows empty name/email/role fields](images/Luis/DallinIncognitoUrl.png) |
+| Corrections | No security correction identified in this test. As a usability improvement, redirect unauthenticated visitors to login or disable profile editing and display a clear sign-in message. |
+
+#### Attack 5 — Browser access to profile after logout
+
+| Item | Result |
+|------|--------|
+| Date | December 7, 2026 |
+| Target | `https://pizza.dallinking.com` |
+| Classification | OWASP A07 – Identification & Authentication Failures |
+| Severity | 0 (Not vulnerable) |
+| Description | Tested browser access to the profile after logout using a tester-controlled account. Logged in, visited the profile, logged out, and used the browser Back button to attempt to return to the authenticated page. The application displayed an unauthorized error and remained on the current page rather than restoring usable authenticated profile access. No successful post-logout access was observed through this browser workflow. Replay of a previously issued token was not tested. |
+| Images | ![Post-logout Back button results in {message: "unauthorized"}](images/Luis/DallinLogoutReturn.png) |
+| Corrections | None required. |
 
 ---
 
 ## Combined summary of learnings
 
-`<FILL: written jointly with partner>`
+The two deployments ended the exercise in very different states, and the contrast is the main
+lesson.
 
-Suggested points to cover:
-- Which classes of bug were most common across both deployments (auth/access-control dominated ours).
-- The default-admin + non-expiring-token chain: a single misconfiguration (default creds) plus a
-  missing control (token expiry/invalidation) compounds into persistent admin access.
-- What hardening each peer had already done vs. what the attack surfaced.
-- Defenses that proved most valuable (parameterized queries, role checks on every mutating route,
-  short-lived tokens with session invalidation).
+**Results at a glance**
+
+| Direction | Confirmed vulnerable | Not vulnerable |
+|-----------|----------------------|----------------|
+| Dallin → Luis (`pizza-service.hazor25.click`) | 5 of 5 (default admin, non-expiring token, passwordless login, SQLi via pagination, stack-trace disclosure) | 0 |
+| Luis → Dallin (`pizza-service.dallinking.com`) | 0 of 5 | 5 of 5 (passwordless login, unauth profile edit, malformed input, unauth profile page, post-logout access) |
+| Luis → Luis (self) | 3 open (passwordless login S3, SQLi in `updateUser` S2, stored XSS S1) | 2 (JWT forgery, cross-franchise access control) |
+
+**What this tells us**
+
+- **Authentication and access-control bugs dominated.** Every high-severity finding on either
+  side was an auth failure (passwordless login, default admin, non-expiring token) or a broken
+  access-control / injection issue — the OWASP A01/A03/A07 categories. Classic business-logic or
+  novel exploits never came up; the seed code's defaults were the whole attack surface.
+- **The same seed bug appeared on both sites, but only one peer had patched it.** The passwordless
+  `PUT /api/auth` login (skipping `bcrypt.compare` when the password is absent) was open on Luis's
+  deployment and confirmed by *both* testers, yet the identical probe against Dallin's deployment
+  returned a clean `400 "email and password are required"`. Dallin had already hardened login,
+  profile authorization, and error handling before the session; Luis's backend was still largely
+  seed code. The difference in outcome came down entirely to remediation done beforehand.
+- **One misconfiguration plus one missing control compounds into persistent admin access.** On
+  Luis's site the default admin credentials (`a@jwt.com`/`admin`) still worked *and* tokens carried
+  no `exp` claim. Either alone is bad; together they mean an attacker can log in as admin and keep a
+  bearer token that never expires — persistent, hard-to-revoke administrative access from a single
+  known password.
+- **Defense-in-depth genuinely helped.** Luis's own self-tests showed where layered defenses paid
+  off: a stored-XSS payload was accepted and returned unescaped by the API (a real backend flaw),
+  but React's text rendering on the frontend neutralized it, so it never executed. The lesson both
+  ways is not to rely on one layer — the API should still reject/encode the input.
+- **The controls that mattered most** were the same handful on both sides: parameterized queries
+  (the SQLi findings all trace to string-interpolated SQL), a real password check on every auth
+  path, role/ownership checks on every mutating route, short-lived tokens with session
+  invalidation, and a production error handler that never returns stack traces or raw SQL.
+
+**Follow-ups**
+
+- Luis to apply the recommended corrections above — the three open self-findings (passwordless
+  login, `updateUser` SQLi, backend XSS) plus the items Dallin surfaced (default admin, token
+  expiry, pagination SQLi, error-handler stack traces) — and re-run the suite to confirm.
+- Dallin's deployment had no confirmed findings this round; worth re-testing after any future
+  changes rather than assuming it stays clean.
